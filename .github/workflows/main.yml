@@ -4,8 +4,8 @@ name: Send emails daily
 on:
   workflow_dispatch:
   schedule:
-    # Every day at 06:37 Beijing/Taipei time (22:37 UTC)
-    - cron: '37 22 * * *'
+    # Every day at 14:15 Beijing/Taipei time (06:15 UTC), after arXiv 05:00 UTC RSS build
+    - cron: '15 6 * * *'
 
 jobs:
   calculate-and-send:
