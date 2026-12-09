@@ -1,12 +1,21 @@
 name: Send emails daily
+
 on:
   workflow_dispatch:
+    inputs:
+      backfill_date:
+        description: 'Optional YYYY-MM-DD date to backfill from arXiv recent list (leave empty for today Atom feed)'
+        required: false
+        default: ''
+        type: string
   schedule:
-    - cron: '0 22 * * *'
+    # Every day at 06:37 Beijing/Taipei time (22:37 UTC)
+    - cron: '37 22 * * *'
 
 jobs:
   calculate-and-send:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -27,8 +36,82 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_API_BASE: ${{ secrets.OPENAI_API_BASE }}
           CUSTOM_CONFIG: ${{ vars.CUSTOM_CONFIG }}
+          BACKFILL_DATE: ${{ inputs.backfill_date }}
         run: |
           printf "%b\n" "$CUSTOM_CONFIG" > config/custom.yaml
           echo "Use custom config: "
           cat config/custom.yaml
-          uv run src/zotero_arxiv_daily/main.py
+          if [ -z "$BACKFILL_DATE" ]; then
+            uv run src/zotero_arxiv_daily/main.py
+          else
+            cat <<'PYEOF' > _run_backfill.py
+          from datetime import datetime
+          from pathlib import Path
+          import os, re, time
+          import arxiv
+          import requests
+          from loguru import logger
+          from zotero_arxiv_daily.retriever.arxiv_retriever import ArxivRetriever
+          from zotero_arxiv_daily.main import main
+
+          backfill_date = os.environ["BACKFILL_DATE"].strip()
+          target_date = datetime.strptime(backfill_date, "%Y-%m-%d").date()
+
+          utils_path = Path("src/zotero_arxiv_daily/utils.py")
+          utils_src = utils_path.read_text(encoding="utf-8")
+          label = f"Daily arXiv {backfill_date.replace('-', '/')} (Backfill)"
+          utils_path.write_text(
+              utils_src.replace("f'Daily arXiv {today}'", repr(label)),
+              encoding="utf-8",
+          )
+
+          def _retrieve_raw_papers_backfill(self):
+              include_cross = bool(self.config.source.arxiv.get("include_cross_list", False))
+              paper_ids, seen = [], set()
+              headers = {"User-Agent": "zotero-arxiv-daily-backfill/1.0"}
+              for cat in self.config.source.arxiv.category:
+                  url = f"https://arxiv.org/list/{cat}/recent?skip=0&show=2000"
+                  resp = requests.get(url, headers=headers, timeout=30)
+                  resp.raise_for_status()
+                  parts = re.split(r"(<h3[^>]*>.*?</h3>)", resp.text, flags=re.S)
+                  for i in range(1, len(parts), 2):
+                      heading = re.sub(r"<[^>]+>", "", parts[i]).strip()
+                      dm = re.search(r"[A-Za-z]{3},\s+(\d{1,2}\s+[A-Za-z]{3}\s+\d{4})", heading)
+                      if not dm:
+                          continue
+                      if datetime.strptime(dm.group(1), "%d %b %Y").date() != target_date:
+                          continue
+                      body = parts[i + 1] if i + 1 < len(parts) else ""
+                      for dt, dd in re.findall(r"<dt>(.*?)</dt>\s*<dd>(.*?)</dd>", body, flags=re.S):
+                          m = re.search(r"/abs/([0-9]{4}\.[0-9]{4,5})", dt)
+                          if not m:
+                              continue
+                          if not include_cross and ("cross-list from" in dt.lower() or "cross-list from" in dd.lower()):
+                              continue
+                          aid = m.group(1)
+                          if aid not in seen:
+                              seen.add(aid)
+                              paper_ids.append(aid)
+              logger.info(f"Backfill {backfill_date}: collected {len(paper_ids)} unique paper IDs")
+              if self.config.executor.debug:
+                  paper_ids = paper_ids[:10]
+              client = arxiv.Client(page_size=50, delay_seconds=3.1, num_retries=5)
+              results = []
+              for start in range(0, len(paper_ids), 50):
+                  chunk = paper_ids[start : start + 50]
+                  for attempt in range(3):
+                      try:
+                          results.extend(client.results(arxiv.Search(id_list=chunk, max_results=len(chunk))))
+                          break
+                      except Exception as exc:
+                          if attempt == 2:
+                              raise
+                          logger.warning(f"Chunk {start} retry {attempt + 1}: {exc}")
+                          time.sleep(5)
+              return results
+
+          ArxivRetriever._retrieve_raw_papers = _retrieve_raw_papers_backfill
+          main()
+          PYEOF
+            uv run python _run_backfill.py
+          fi
