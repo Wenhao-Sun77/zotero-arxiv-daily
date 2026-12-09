@@ -46,24 +46,29 @@ jobs:
           else
             cat <<'PYEOF' > _run_backfill.py
           from datetime import datetime
-          from pathlib import Path
-          import os, re, time
+          import os, re, runpy, time
           import arxiv
           import requests
           from loguru import logger
+          import zotero_arxiv_daily.utils as _utils
           from zotero_arxiv_daily.retriever.arxiv_retriever import ArxivRetriever
-          from zotero_arxiv_daily.main import main
 
           backfill_date = os.environ["BACKFILL_DATE"].strip()
           target_date = datetime.strptime(backfill_date, "%Y-%m-%d").date()
 
-          utils_path = Path("src/zotero_arxiv_daily/utils.py")
-          utils_src = utils_path.read_text(encoding="utf-8")
-          label = f"Daily arXiv {backfill_date.replace('-', '/')} (Backfill)"
-          utils_path.write_text(
-              utils_src.replace("f'Daily arXiv {today}'", repr(label)),
-              encoding="utf-8",
-          )
+          class _FixedDate:
+              def strftime(self, fmt):
+                  return f"{backfill_date.replace('-', '/')} (Backfill)"
+
+          class _FixedDatetime:
+              @classmethod
+              def now(cls, tz=None):
+                  return _FixedDate()
+
+          class _FakeDatetimeMod:
+              datetime = _FixedDatetime
+
+          _utils.datetime = _FakeDatetimeMod
 
           def _retrieve_raw_papers_backfill(self):
               include_cross = bool(self.config.source.arxiv.get("include_cross_list", False))
@@ -111,7 +116,7 @@ jobs:
               return results
 
           ArxivRetriever._retrieve_raw_papers = _retrieve_raw_papers_backfill
-          main()
+          runpy.run_path("src/zotero_arxiv_daily/main.py", run_name="__main__")
           PYEOF
             uv run python _run_backfill.py
           fi
